@@ -74,7 +74,9 @@ static void parse_args(int argc, char **argv, Args *args)
         .cg_fs_dir = "/sys/fs/cgroup",
         .delim = ';'
     };
-    char c = 0;
+    // int, because getopt() returns -1 at the end, which a char can't hold
+    // where it is unsigned, e.g., on ARM
+    int c = 0;
     bool found_cmd = false;
     // '-' prefix: no reordering of arguments, non-option (positional) arguments are
     // returned as argument to the 1 option
@@ -229,7 +231,8 @@ static int check_cgroupfs_memory(const Args *args, const char *filename, const c
         goto error;
     }
     const char *p = strstr(buf, "memory");
-    if (!p || !(p[6] == 0 || p[6] == ' ')) {
+    // the list of controllers ends with a newline
+    if (!p || !(p[6] == 0 || p[6] == ' ' || p[6] == '\n')) {
         fprintf(stderr, "Cgroup memory controller isn't %s in %s"
                 " (%s)\n", verb, fn, hint);
         r = -23;
@@ -251,6 +254,17 @@ static int check_cgroupfs(const Args *args)
     return r;
 }
 
+// removes, after a failed setup, the leaf cgroup, if any, and the cgroup
+// directory, whose file descriptor 'fd' is closed, if any
+static void remove_failed_cgroup(const Args *args, int fd)
+{
+    if (fd != -1) {
+        unlinkat(fd, "leaf", AT_REMOVEDIR);
+        close(fd);
+    }
+    rmdir(args->cg_dir);
+}
+
 static int setup_cgroup(const Args *args, int *ofd)
 {
     if (!mkdtemp(args->cg_dir)) {
@@ -262,6 +276,7 @@ static int setup_cgroup(const Args *args, int *ofd)
     if (fd == -1) {
         fprintf(stderr, "Can't open %s (errno: %d - %s)\n", args->cg_dir,
                 errno, strerrorname_np(errno));
+        remove_failed_cgroup(args, -1);
         return -2;
     }
 
@@ -272,16 +287,20 @@ static int setup_cgroup(const Args *args, int *ofd)
     if (mkdirat(fd, fn, 0700) == -1) {
         fprintf(stderr, "Can't mdir %s/%s (errno: %d - %s)\n", args->cg_dir, fn,
                 errno, strerrorname_np(errno));
+        remove_failed_cgroup(args, fd);
         return -3;
     }
 
-    if (add_memory_controller(fd, args))
-         return -3;
+    if (add_memory_controller(fd, args)) {
+        remove_failed_cgroup(args, fd);
+        return -3;
+    }
 
     int cg_fd = openat(fd, fn, O_PATH);
-    if (fd == -1) {
+    if (cg_fd == -1) {
         fprintf(stderr, "Can't open %s/%s (errno: %d - %s)\n", args->cg_dir, fn,
                 errno, strerrorname_np(errno));
+        remove_failed_cgroup(args, fd);
         return -4;
     }
 
